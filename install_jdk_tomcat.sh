@@ -257,14 +257,40 @@ task_java() {
         ln -sf "${java17_bin}" /usr/local/bin/java
     fi
 
-    log "Active java version:"
-    java -version
-
-    # Verify we actually got 17.
-    java -version 2>&1 | grep -q '"17' \
-        || die "java -version does not report 17 after setting alternatives. Check manually."
-
+    # Derive JAVA_HOME from the real 17 binary (NOT from PATH, which may be
+    # hijacked by a manually-installed JDK under /opt).
     JAVA_HOME="$(dirname "$(dirname "$(readlink -f "${java17_bin}")")")"
+
+    # Verify against the actual 17 binary, not the PATH default.
+    log "Verifying the installed Java 17 binary:"
+    "${java17_bin}" -version
+    "${java17_bin}" -version 2>&1 | grep -q '"17' \
+        || die "Resolved binary ${java17_bin} does not report version 17."
+
+    # Make Java 17 win in PATH for all future login shells. A manually
+    # installed JDK (e.g. /opt/jdk1.8.0_221) is often prepended to PATH via
+    # /etc/profile.d and would otherwise shadow the alternatives-managed
+    # /usr/bin/java. Putting JAVA_HOME/bin first guarantees 17 is used.
+    log "Writing /etc/profile.d/jdk17.sh to pin JAVA_HOME and PATH"
+    cat > /etc/profile.d/jdk17.sh <<EOF
+# Managed by install_jdk_tomcat.sh — pin OpenJDK 17 as the default Java.
+export JAVA_HOME="${JAVA_HOME}"
+export PATH="\${JAVA_HOME}/bin:\${PATH}"
+EOF
+    chmod 644 /etc/profile.d/jdk17.sh
+
+    # Warn if the CURRENT PATH still resolves java to something other than 17,
+    # so the operator knows why their existing shell still shows the old one.
+    local current_java
+    current_java="$(command -v java 2>/dev/null || true)"
+    if [[ -n "${current_java}" ]] && ! "${current_java}" -version 2>&1 | grep -q '"17'; then
+        warn "Your CURRENT shell still resolves 'java' to: ${current_java}"
+        warn "  (likely a JDK prepended to PATH outside the package manager)."
+        warn "  New login shells will use 17 via /etc/profile.d/jdk17.sh."
+        warn "  To fix THIS shell now, run:  source /etc/profile.d/jdk17.sh"
+        warn "  Tomcat is unaffected: its systemd unit pins JAVA_HOME=${JAVA_HOME}."
+    fi
+
     log "JAVA_HOME=${JAVA_HOME}"
 }
 
