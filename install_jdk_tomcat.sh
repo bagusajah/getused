@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+#
+# install_jdk_tomcat.sh
+# Automated JDK 17 + Apache Tomcat 10.1.50 installation for a fresh Linux VM,
+# with optional creation of the ORM project directory structure.
+#
+# Supports two families (auto-detected):
+#   - RHEL / Fedora / Rocky / Alma / CentOS Stream   (dnf / yum)
+#   - Debian / Ubuntu                                (apt)
+#
+# PIPELINE MODES  (cumulative — each step includes the previous ones):
+#   sudo ./install_jdk_tomcat.sh                   # update + java + tomcat  [default]
+#   sudo ./install_jdk_tomcat.sh --update          # system update only
+#   sudo ./install_jdk_tomcat.sh --java            # update + java
+#   sudo ./install_jdk_tomcat.sh --with-dirs       # update + java + tomcat + project dirs
+#
+# SINGLE-TASK MODES  (run exactly one step, skipping all others):
+#   sudo ./install_jdk_tomcat.sh --only-update     # only: system update
+#   sudo ./install_jdk_tomcat.sh --only-java       # only: java install
+#   sudo ./install_jdk_tomcat.sh --only-tomcat     # only: tomcat install
+#   sudo ./install_jdk_tomcat.sh --only-dirs       # only: create project dirs
+#
+# ENV OVERRIDES (non-interactive equivalents):
+#   TOMCAT_VERSION=10.1.51 sudo -E ./install_jdk_tomcat.sh
+#
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Configuration (override via environment if needed)
+# ---------------------------------------------------------------------------
+TOMCAT_VERSION="${TOMCAT_VERSION:-10.1.50}"
+TOMCAT_MAJOR="${TOMCAT_VERSION%%.*}"
+CATALINA_HOME="/opt/tomcat"
+TOMCAT_USER="tomcat"
+TOMCAT_TARBALL="apache-tomcat-${TOMCAT_VERSION}.tar.gz"
+TOMCAT_URL_LIVE="https://downloads.apache.org/tomcat/tomcat-${TOMCAT_MAJOR}/v${TOMCAT_VERSION}/bin/${TOMCAT_TARBALL}"
+TOMCAT_URL_ARCHIVE="https://archive.apache.org/dist/tomcat/tomcat-${TOMCAT_MAJOR}/v${TOMCAT_VERSION}/bin/${TOMCAT_TARBALL}"
+JVM_OPTS_MEM="-Xms512M -Xmx1024M"
+
+ASSETS_DIR="${CATALINA_HOME}/project-assets"
+LOGS_DIR="${CATALINA_HOME}/project-logs"
+
+PROJECT_ASSET_DIRS=(
+    ACTION_PLAN
+    ACTION_PLAN_LED
+    AE_RCTS_WORKING_PAPER
+    ANNUAL_PLAN
+    ARBUTUS_EXE_FILE
+    ARBUTUS_FOLDER
+    ASST_SIMPLE
+    AUDIT_OPINION
+    AUDIT_SKAIT
+    AVATAR_PROFILE
+    CAPITAL_REQ_RESULT
+    CAPITAL_REQ_SOURCE
+    CAPITAL_REQ_TEMPLATE
+    CREDIT_MONITORING_CREDIT_ACQUISITION
+    CREDIT_MONITORING_TMT_PENSIUN
+    CRO
+    DATABASE_LAPORAN_HASIL_PEMERIKSAAN
+    DP_CASH_OPNAME
+    DS_SHARED
+    DS_SHARED_BCKUP
+    ELIB
+    FILE_MASTER
+    FRAUD
+    GAP_SATKER
+    GPT_DOCUMENT_KNOWLEDGE
+    KPI_CORPORATE_OBJECTIVE
+    KRI
+    LAPORAN_HASIL_PEMERIKSAAN
+    LAPORAN_KLARIFIKASI_KEGIATAN
+    LEGAL_SACTIONS
+    OTHER_SOURCE
+    OUTPUT_REPORT_ARBUTUS_FOLDER
+    POLICY
+    RCMI
+    RCSA_ASST
+    REGULATORY_HANDLING
+    REPORT_MONITORING
+    RISK_OWNER_ACTUAL
+    RISK_OWNER_INHERENT
+    RISK_OWNER_TARGET
+    RISK_PROFILE_MANUAL
+    RISK_TYPE_VS_DEPARTMENT_WEIGHTAGE
+    RLED
+    RMI
+    SAF
+    SAF_OJK_RESULT
+    SAF_OJK_TEMPLATE
+    SAF_REPORT_TEMPLATE
+    SOCIALIZATION_METHOD
+    TEMPLATE_OJK
+    TRESHOLD_BOTTOM_UP
+    USER_GUIDE
+    attachment/topDown
+)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+log()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    grep '^#' "$0" | sed -n '3,36p' | sed 's/^# \{0,1\}//'
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+# Task flags — default is the full pipeline without dirs.
+DO_UPDATE=yes
+DO_JAVA=yes
+DO_TOMCAT=yes
+DO_DIRS=no
+
+# Track whether the user explicitly set a mode (to enable the interactive
+# dirs prompt only when no explicit mode was given).
+EXPLICIT_MODE=no
+
+parse_args() {
+    for arg in "$@"; do
+        case "$arg" in
+            # ── Pipeline modes (cumulative) ──────────────────────────────
+            --update)
+                DO_UPDATE=yes; DO_JAVA=no; DO_TOMCAT=no; DO_DIRS=no
+                EXPLICIT_MODE=yes ;;
+            --java)
+                DO_UPDATE=yes; DO_JAVA=yes; DO_TOMCAT=no; DO_DIRS=no
+                EXPLICIT_MODE=yes ;;
+            --with-dirs)
+                DO_UPDATE=yes; DO_JAVA=yes; DO_TOMCAT=yes; DO_DIRS=yes
+                EXPLICIT_MODE=yes ;;
+
+            # ── Single-task modes ────────────────────────────────────────
+            --only-update)
+                DO_UPDATE=yes; DO_JAVA=no; DO_TOMCAT=no; DO_DIRS=no
+                EXPLICIT_MODE=yes ;;
+            --only-java)
+                DO_UPDATE=no; DO_JAVA=yes; DO_TOMCAT=no; DO_DIRS=no
+                EXPLICIT_MODE=yes ;;
+            --only-tomcat)
+                DO_UPDATE=no; DO_JAVA=no; DO_TOMCAT=yes; DO_DIRS=no
+                EXPLICIT_MODE=yes ;;
+            --only-dirs)
+                DO_UPDATE=no; DO_JAVA=no; DO_TOMCAT=no; DO_DIRS=yes
+                EXPLICIT_MODE=yes ;;
+
+            # ── Misc ─────────────────────────────────────────────────────
+            -h|--help) usage ;;
+            *) die "Unknown option: '$arg'  (try --help)" ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Distro detection
+# ---------------------------------------------------------------------------
+detect_distro() {
+    [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release; unsupported system."
+    # shellcheck disable=SC1091
+    . /etc/os-release
+
+    local id_all="${ID:-} ${ID_LIKE:-}"
+
+    if command -v dnf &>/dev/null; then
+        PKG_FAMILY="rhel"; PKG_MGR="dnf"
+    elif command -v yum &>/dev/null && [[ "${id_all}" =~ (rhel|fedora|centos|rocky|alma) ]]; then
+        PKG_FAMILY="rhel"; PKG_MGR="yum"
+    elif command -v apt-get &>/dev/null; then
+        PKG_FAMILY="debian"; PKG_MGR="apt-get"
+    else
+        die "Unsupported distro: ID='${ID:-?}', ID_LIKE='${ID_LIKE:-?}'. Need dnf/yum or apt."
+    fi
+
+    if [[ "${PKG_FAMILY}" == "rhel" ]]; then
+        JAVA_PKGS=(java-17-openjdk java-17-openjdk-devel)
+    else
+        JAVA_PKGS=(openjdk-17-jdk)
+    fi
+
+    log "Detected: ${PRETTY_NAME:-$ID} -> family='${PKG_FAMILY}', pkg manager='${PKG_MGR}'"
+}
+
+pkg_update_system() {
+    if [[ "${PKG_FAMILY}" == "rhel" ]]; then
+        "${PKG_MGR}" update -y
+    else
+        export DEBIAN_FRONTEND=noninteractive
+        "${PKG_MGR}" update -y
+        "${PKG_MGR}" upgrade -y
+    fi
+}
+
+pkg_install() {
+    if [[ "${PKG_FAMILY}" == "rhel" ]]; then
+        "${PKG_MGR}" install -y "$@"
+    else
+        export DEBIAN_FRONTEND=noninteractive
+        "${PKG_MGR}" install -y "$@"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Task 1 — System update
+# ---------------------------------------------------------------------------
+task_update() {
+    log "TASK: System update"
+    pkg_update_system
+    log "System update complete."
+}
+
+# ---------------------------------------------------------------------------
+# Task 2 — Install Java JDK 17
+# ---------------------------------------------------------------------------
+task_java() {
+    log "TASK: Install OpenJDK 17"
+    pkg_install "${JAVA_PKGS[@]}" curl tar
+    java -version
+    JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+    log "JAVA_HOME=${JAVA_HOME}"
+}
+
+# ---------------------------------------------------------------------------
+# Task 3 — Install Apache Tomcat (steps 3–11)
+# ---------------------------------------------------------------------------
+task_tomcat() {
+    # Resolve JAVA_HOME if java is already installed but this task runs standalone.
+    if command -v java &>/dev/null; then
+        JAVA_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")}"
+    else
+        die "Java is not installed or not on PATH. Run --java (or default mode) first."
+    fi
+
+    # Step 3 — Create Tomcat system user
+    log "TASK: Install Apache Tomcat ${TOMCAT_VERSION}  [step 3/9]"
+    log "Step 3/9: Creating '${TOMCAT_USER}' system user"
+    if id "${TOMCAT_USER}" &>/dev/null; then
+        warn "User '${TOMCAT_USER}' already exists, skipping."
+    else
+        useradd -m -U -d "${CATALINA_HOME}" -s /bin/false "${TOMCAT_USER}"
+    fi
+    id "${TOMCAT_USER}"
+
+    # Step 4 — Download Tomcat
+    log "Step 4/9: Downloading Apache Tomcat ${TOMCAT_VERSION}"
+    cd /tmp
+    if [[ -f "${TOMCAT_TARBALL}" ]]; then
+        warn "${TOMCAT_TARBALL} already present in /tmp, re-using it."
+    else
+        if ! curl -fSL -o "${TOMCAT_TARBALL}" "${TOMCAT_URL_LIVE}"; then
+            warn "Live mirror failed, trying archive..."
+            curl -fSL -o "${TOMCAT_TARBALL}" "${TOMCAT_URL_ARCHIVE}" \
+                || die "Could not download Tomcat ${TOMCAT_VERSION} from either mirror."
+        fi
+    fi
+    ls -lh "${TOMCAT_TARBALL}"
+
+    # Step 5 — Extract
+    log "Step 5/9: Extracting Tomcat to ${CATALINA_HOME}"
+    mkdir -p "${CATALINA_HOME}"
+    tar -xf "${TOMCAT_TARBALL}" -C "${CATALINA_HOME}" --strip-components=1
+    ls "${CATALINA_HOME}"
+
+    # Step 6 — Permissions
+    log "Step 6/9: Setting ownership and permissions"
+    chown -R "${TOMCAT_USER}:${TOMCAT_USER}" "${CATALINA_HOME}"
+    chmod +x "${CATALINA_HOME}"/bin/*.sh
+
+    # Step 7 — Systemd service
+    log "Step 7/9: Creating systemd service file"
+    cat > /etc/systemd/system/tomcat.service <<EOF
+[Unit]
+Description=Apache Tomcat ${TOMCAT_VERSION}
+After=network.target
+
+[Service]
+Type=forking
+
+User=${TOMCAT_USER}
+Group=${TOMCAT_USER}
+
+Environment="JAVA_HOME=${JAVA_HOME}"
+Environment="CATALINA_PID=${CATALINA_HOME}/temp/tomcat.pid"
+Environment="CATALINA_HOME=${CATALINA_HOME}"
+Environment="CATALINA_BASE=${CATALINA_HOME}"
+Environment="CATALINA_OPTS=${JVM_OPTS_MEM} -server"
+Environment="JAVA_OPTS=-Djava.awt.headless=true -Djava.security.egd=file:/dev/./urandom"
+
+ExecStart=${CATALINA_HOME}/bin/startup.sh
+ExecStop=${CATALINA_HOME}/bin/shutdown.sh
+
+RestartSec=10
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    # Step 8 — Reload systemd
+    log "Step 8/9: Reloading systemd daemon"
+    systemctl daemon-reload
+
+    # Step 9 — Enable & start
+    log "Step 9/9: Enabling and starting Tomcat"
+    systemctl enable tomcat
+    systemctl restart tomcat
+    sleep 3
+    systemctl --no-pager status tomcat || true
+
+    # Port check
+    log "Verifying Tomcat is listening on port 8080"
+    if command -v ss &>/dev/null; then
+        ss -tulpn | grep -q ':8080' \
+            && echo "OK: Tomcat is LISTENING on 8080" \
+            || warn "Port 8080 not detected yet (give it a few more seconds)."
+    else
+        netstat -tulpn 2>/dev/null | grep ':8080' || warn "netstat/ss not available."
+    fi
+
+    # Firewall
+    if systemctl is-active --quiet firewalld 2>/dev/null; then
+        log "Opening port 8080 in firewalld"
+        firewall-cmd --permanent --add-port=8080/tcp
+        firewall-cmd --reload
+    elif command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        log "Opening port 8080 in ufw"
+        ufw allow 8080/tcp
+    else
+        warn "No active firewalld/ufw detected; ensure port 8080 is open if needed."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Task 4 — Create ORM project directory structure
+# ---------------------------------------------------------------------------
+task_dirs() {
+    log "TASK: Create ORM project directory structure under ${CATALINA_HOME}"
+
+    if ! id "${TOMCAT_USER}" &>/dev/null; then
+        warn "User '${TOMCAT_USER}' not found; creating it."
+        useradd -m -U -d "${CATALINA_HOME}" -s /bin/false "${TOMCAT_USER}"
+    fi
+
+    mkdir -p "${ASSETS_DIR}" "${LOGS_DIR}"
+
+    local count=0
+    for d in "${PROJECT_ASSET_DIRS[@]}"; do
+        mkdir -p "${ASSETS_DIR}/${d}"
+        count=$((count + 1))
+    done
+    log "Created/verified ${count} asset subfolders."
+
+    chown -R "${TOMCAT_USER}:${TOMCAT_USER}" "${ASSETS_DIR}" "${LOGS_DIR}"
+    chmod -R 755 "${ASSETS_DIR}" "${LOGS_DIR}"
+    log "Set owner=${TOMCAT_USER}:${TOMCAT_USER} and mode=755 on project dirs."
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+[[ $EUID -eq 0 ]] || die "Please run as root (sudo $0)."
+
+parse_args "$@"
+detect_distro
+
+# Print the execution plan so the operator can see what will run.
+log "Execution plan:"
+printf '  %-10s %s\n' \
+    "update"  "$(  [[ "${DO_UPDATE}" == "yes" ]] && echo "YES" || echo "skip")" \
+    "java"    "$(  [[ "${DO_JAVA}"   == "yes" ]] && echo "YES" || echo "skip")" \
+    "tomcat"  "$(  [[ "${DO_TOMCAT}" == "yes" ]] && echo "YES" || echo "skip")" \
+    "dirs"    "$( [[ "${DO_DIRS}"   == "yes" ]] && echo "YES" || echo "skip")"
+
+# Interactive dirs prompt — only when running the default pipeline and no
+# explicit mode was provided on the command line.
+if [[ "${EXPLICIT_MODE}" == "no" && "${DO_DIRS}" == "no" && -t 0 ]]; then
+    read -rp $'\nAlso create the ORM project directory structure? [y/N] ' _reply
+    [[ "${_reply,,}" == "y" || "${_reply,,}" == "yes" ]] && DO_DIRS=yes
+fi
+
+# Execute tasks in order.
+[[ "${DO_UPDATE}" == "yes" ]] && task_update
+[[ "${DO_JAVA}"   == "yes" ]] && task_java
+[[ "${DO_TOMCAT}" == "yes" ]] && task_tomcat
+[[ "${DO_DIRS}"   == "yes" ]] && task_dirs
+
+# ---------------------------------------------------------------------------
+# Final summary
+# ---------------------------------------------------------------------------
+SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+log "All done!"
+[[ "${DO_TOMCAT}" == "yes" ]] && echo "  Tomcat:         http://${SERVER_IP:-<SERVER_IP>}:8080"
+[[ "${DO_DIRS}"   == "yes" ]] && echo "  Project assets: ${ASSETS_DIR}"
+[[ "${DO_DIRS}"   == "yes" ]] && echo "  Project logs:   ${LOGS_DIR}"
