@@ -219,8 +219,52 @@ task_update() {
 task_java() {
     log "TASK: Install OpenJDK 17"
     pkg_install "${JAVA_PKGS[@]}" curl tar
+
+    # Locate the newly installed java 17 binary directly — do NOT rely on
+    # the current PATH default, which may still point to an older JRE/JDK.
+    local java17_bin
+    if [[ "${PKG_FAMILY}" == "rhel" ]]; then
+        java17_bin="$(alternatives --list 2>/dev/null \
+            | awk '/^java[[:space:]]/ && /java-17/ {print $3}' | head -1)"
+        # Fallback: scan known RHEL JVM path
+        [[ -z "${java17_bin}" ]] && \
+            java17_bin="$(find /usr/lib/jvm -name java -path '*/java-17*' 2>/dev/null | head -1)"
+    else
+        java17_bin="$(find /usr/lib/jvm -name java -path '*java-17*' 2>/dev/null | head -1)"
+    fi
+
+    [[ -z "${java17_bin}" ]] && die "Could not locate java 17 binary after install."
+    log "Found Java 17 binary: ${java17_bin}"
+
+    # Force java 17 as the system default via update-alternatives.
+    local alt_cmd
+    if command -v update-alternatives &>/dev/null; then
+        alt_cmd="update-alternatives"
+    elif command -v alternatives &>/dev/null; then
+        alt_cmd="alternatives"
+    fi
+
+    if [[ -n "${alt_cmd:-}" ]]; then
+        log "Setting Java 17 as default via ${alt_cmd}"
+        "${alt_cmd}" --set java "${java17_bin}"
+        # Also update javac if present alongside java
+        local javac17_bin="${java17_bin/\/bin\/java//bin/javac}"
+        if [[ -x "${javac17_bin}" ]]; then
+            "${alt_cmd}" --set javac "${javac17_bin}" 2>/dev/null || true
+        fi
+    else
+        warn "No alternatives command found; creating symlink manually."
+        ln -sf "${java17_bin}" /usr/local/bin/java
+    fi
+
+    log "Active java version:"
     java -version
-    JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+
+    # Verify we actually got 17.
+    java -version 2>&1 | grep -q '"17' \
+        || die "java -version does not report 17 after setting alternatives. Check manually."
+
+    JAVA_HOME="$(dirname "$(dirname "$(readlink -f "${java17_bin}")")")"
     log "JAVA_HOME=${JAVA_HOME}"
 }
 
