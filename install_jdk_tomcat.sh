@@ -32,13 +32,24 @@ TOMCAT_VERSION="${TOMCAT_VERSION:-10.1.50}"
 TOMCAT_MAJOR="${TOMCAT_VERSION%%.*}"
 CATALINA_HOME="/opt/tomcat"
 TOMCAT_USER="tomcat"
+TOMCAT_UID="${TOMCAT_UID:-}"        # set to match the NFS file owner UID if needed
 TOMCAT_TARBALL="apache-tomcat-${TOMCAT_VERSION}.tar.gz"
 TOMCAT_URL_LIVE="https://downloads.apache.org/tomcat/tomcat-${TOMCAT_MAJOR}/v${TOMCAT_VERSION}/bin/${TOMCAT_TARBALL}"
 TOMCAT_URL_ARCHIVE="https://archive.apache.org/dist/tomcat/tomcat-${TOMCAT_MAJOR}/v${TOMCAT_VERSION}/bin/${TOMCAT_TARBALL}"
 JVM_OPTS_MEM="-Xms512M -Xmx1024M"
 
+# Local paths for state files that must NOT live on NFS.
+# PID file and per-instance work dir on NFS cause lock/start-stop failures.
+TOMCAT_LOCAL_HOME="/var/lib/tomcat"         # local home for the tomcat user
+TOMCAT_PID_DIR="/run/tomcat"                # tmpfs — recreated on every boot
+TOMCAT_PID_FILE="${TOMCAT_PID_DIR}/tomcat.pid"
+
 ASSETS_DIR="${CATALINA_HOME}/project-assets"
 LOGS_DIR="${CATALINA_HOME}/project-logs"
+
+# Flag: skip chown/chmod on CATALINA_HOME when it is an NFS mount.
+# Auto-detected below; can be overridden: NFS_MOUNT=yes|no
+NFS_MOUNT="${NFS_MOUNT:-}"
 
 PROJECT_ASSET_DIRS=(
     ACTION_PLAN
@@ -305,15 +316,40 @@ task_tomcat() {
         die "Java is not installed or not on PATH. Run --java (or default mode) first."
     fi
 
+    # Auto-detect whether CATALINA_HOME is on an NFS mount.
+    if [[ -z "${NFS_MOUNT}" ]]; then
+        if findmnt -n -o FSTYPE "${CATALINA_HOME}" 2>/dev/null | grep -qi nfs; then
+            NFS_MOUNT=yes
+        else
+            NFS_MOUNT=no
+        fi
+    fi
+    log "NFS_MOUNT=${NFS_MOUNT} (CATALINA_HOME=${CATALINA_HOME})"
+
     # Step 3 — Create Tomcat system user
     log "TASK: Install Apache Tomcat ${TOMCAT_VERSION}  [step 3/9]"
     log "Step 3/9: Creating '${TOMCAT_USER}' system user"
+
+    # When /opt/tomcat is NFS, use a LOCAL home so the user record doesn't
+    # depend on the NFS mount being available at login time.
+    mkdir -p "${TOMCAT_LOCAL_HOME}"
     if id "${TOMCAT_USER}" &>/dev/null; then
         warn "User '${TOMCAT_USER}' already exists, skipping."
     else
-        useradd -m -U -d "${CATALINA_HOME}" -s /bin/false "${TOMCAT_USER}"
+        if [[ -n "${TOMCAT_UID}" ]]; then
+            # Create with an explicit UID to match the NFS file owner.
+            useradd -M -U -u "${TOMCAT_UID}" -d "${TOMCAT_LOCAL_HOME}" \
+                    -s /bin/false "${TOMCAT_USER}"
+        else
+            useradd -M -U -d "${TOMCAT_LOCAL_HOME}" -s /bin/false "${TOMCAT_USER}"
+        fi
     fi
     id "${TOMCAT_USER}"
+
+    if [[ "${NFS_MOUNT}" == "yes" ]]; then
+        warn "CATALINA_HOME is on NFS — skipping chown on ${CATALINA_HOME}."
+        warn "Ensure the NFS share is owned/writable by UID=$(id -u "${TOMCAT_USER}") on the NAS side."
+    fi
 
     # Step 4 — Download Tomcat
     log "Step 4/9: Downloading Apache Tomcat ${TOMCAT_VERSION}"
@@ -337,15 +373,26 @@ task_tomcat() {
 
     # Step 6 — Permissions
     log "Step 6/9: Setting ownership and permissions"
-    chown -R "${TOMCAT_USER}:${TOMCAT_USER}" "${CATALINA_HOME}"
+    if [[ "${NFS_MOUNT}" == "yes" ]]; then
+        warn "Skipping chown on NFS mount ${CATALINA_HOME} (would fail with root_squash)."
+        warn "Run this on the NAS or from a host with no_root_squash if needed:"
+        warn "  chown -R $(id -u "${TOMCAT_USER}"):$(id -g "${TOMCAT_USER}") ${CATALINA_HOME}"
+    else
+        chown -R "${TOMCAT_USER}:${TOMCAT_USER}" "${CATALINA_HOME}"
+    fi
     chmod +x "${CATALINA_HOME}"/bin/*.sh
+
+    # Create the local PID directory on tmpfs (survives reboots via systemd RuntimeDirectory).
+    mkdir -p "${TOMCAT_PID_DIR}"
+    chown "${TOMCAT_USER}:${TOMCAT_USER}" "${TOMCAT_PID_DIR}"
 
     # Step 7 — Systemd service
     log "Step 7/9: Creating systemd service file"
     cat > /etc/systemd/system/tomcat.service <<EOF
 [Unit]
 Description=Apache Tomcat ${TOMCAT_VERSION}
-After=network.target
+After=network.target remote-fs.target
+# remote-fs.target ensures NFS mounts are available before Tomcat starts.
 
 [Service]
 Type=forking
@@ -353,8 +400,13 @@ Type=forking
 User=${TOMCAT_USER}
 Group=${TOMCAT_USER}
 
+# RuntimeDirectory creates /run/tomcat on every boot (tmpfs) and sets ownership.
+# This keeps the PID file off NFS where file locks are unreliable.
+RuntimeDirectory=tomcat
+RuntimeDirectoryMode=0755
+
 Environment="JAVA_HOME=${JAVA_HOME}"
-Environment="CATALINA_PID=${CATALINA_HOME}/temp/tomcat.pid"
+Environment="CATALINA_PID=${TOMCAT_PID_FILE}"
 Environment="CATALINA_HOME=${CATALINA_HOME}"
 Environment="CATALINA_BASE=${CATALINA_HOME}"
 Environment="CATALINA_OPTS=${JVM_OPTS_MEM} -server"
@@ -412,7 +464,17 @@ task_dirs() {
 
     if ! id "${TOMCAT_USER}" &>/dev/null; then
         warn "User '${TOMCAT_USER}' not found; creating it."
-        useradd -m -U -d "${CATALINA_HOME}" -s /bin/false "${TOMCAT_USER}"
+        mkdir -p "${TOMCAT_LOCAL_HOME}"
+        useradd -M -U -d "${TOMCAT_LOCAL_HOME}" -s /bin/false "${TOMCAT_USER}"
+    fi
+
+    # Auto-detect NFS if not already set.
+    if [[ -z "${NFS_MOUNT}" ]]; then
+        if findmnt -n -o FSTYPE "${CATALINA_HOME}" 2>/dev/null | grep -qi nfs; then
+            NFS_MOUNT=yes
+        else
+            NFS_MOUNT=no
+        fi
     fi
 
     mkdir -p "${ASSETS_DIR}" "${LOGS_DIR}"
@@ -424,9 +486,15 @@ task_dirs() {
     done
     log "Created/verified ${count} asset subfolders."
 
-    chown -R "${TOMCAT_USER}:${TOMCAT_USER}" "${ASSETS_DIR}" "${LOGS_DIR}"
-    chmod -R 755 "${ASSETS_DIR}" "${LOGS_DIR}"
-    log "Set owner=${TOMCAT_USER}:${TOMCAT_USER} and mode=755 on project dirs."
+    if [[ "${NFS_MOUNT}" == "yes" ]]; then
+        warn "NFS mount detected — skipping chown on project dirs."
+        warn "Ensure the NAS share grants write access to UID=$(id -u "${TOMCAT_USER}")."
+    else
+        chown -R "${TOMCAT_USER}:${TOMCAT_USER}" "${ASSETS_DIR}" "${LOGS_DIR}"
+    fi
+    chmod -R 755 "${ASSETS_DIR}" "${LOGS_DIR}" 2>/dev/null \
+        || warn "chmod on NFS may be restricted; verify permissions on the NAS side."
+    log "Project dirs created under ${ASSETS_DIR}"
 }
 
 # ---------------------------------------------------------------------------
