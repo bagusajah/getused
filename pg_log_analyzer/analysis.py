@@ -6,7 +6,7 @@ import itertools
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Iterable, Optional
 
 from normalize import normalize_message, truncate
@@ -17,7 +17,6 @@ DEFAULT_TOP_N = 20
 DEFAULT_SLOW_QUERY_LIMIT = 200
 DEFAULT_SLOW_QUERY_THRESHOLD_MS = 1000.0
 DEFAULT_BRUTE_FORCE_THRESHOLD = 5
-DEFAULT_BRUTE_FORCE_WINDOW_MIN = 10
 
 _HOST_RE = re.compile(r"host=([^\s,]+)")
 _USER_RE = re.compile(r'user "([^"]+)"')
@@ -79,7 +78,9 @@ class AnalysisResult:
     connections_by_user_db: Counter = field(default_factory=Counter)
     connections_by_host: Counter = field(default_factory=Counter)
     auth_failure_count: int = 0
-    auth_failures_by_host: dict = field(default_factory=dict)  # host -> list[timestamp]
+    auth_failure_count_by_host: dict = field(default_factory=dict)
+    auth_failure_first_by_host: dict = field(default_factory=dict)
+    auth_failure_last_by_host: dict = field(default_factory=dict)
     auth_failure_users_by_host: dict = field(default_factory=lambda: defaultdict(set))
 
     findings: list = field(default_factory=list)
@@ -107,14 +108,12 @@ def analyze(
     slow_query_limit: int = DEFAULT_SLOW_QUERY_LIMIT,
     slow_query_threshold_ms: float = DEFAULT_SLOW_QUERY_THRESHOLD_MS,
     brute_force_threshold: int = DEFAULT_BRUTE_FORCE_THRESHOLD,
-    brute_force_window_min: int = DEFAULT_BRUTE_FORCE_WINDOW_MIN,
 ) -> AnalysisResult:
     result = AnalysisResult(bucket_seconds=bucket_seconds)
     slow_heap: list = []
     heap_seq = itertools.count()
     deadlock_cap = 500
     lock_wait_cap = 500
-    auth_cap_per_host = 1000
 
     for entry in entries:
         result.total_entries += 1
@@ -186,8 +185,7 @@ def analyze(
             "password authentication failed" in msg_lower
             or "authentication failed" in msg_lower
             or "no pg_hba.conf entry" in msg_lower
-            or "role" in msg_lower
-            and "does not exist" in msg_lower
+            or ("role" in msg_lower and "does not exist" in msg_lower)
         ):
             result.auth_failure_count += 1
             host = entry.remote_host
@@ -198,47 +196,40 @@ def analyze(
             if not user:
                 m = _USER_RE.search(entry.message)
                 user = m.group(1) if m else ""
-            bucket_list = result.auth_failures_by_host.setdefault(host, [])
-            if len(bucket_list) < auth_cap_per_host:
-                bucket_list.append(entry.timestamp)
+            result.auth_failure_count_by_host[host] = result.auth_failure_count_by_host.get(host, 0) + 1
+            if entry.timestamp is not None:
+                if host not in result.auth_failure_first_by_host:
+                    result.auth_failure_first_by_host[host] = entry.timestamp
+                result.auth_failure_last_by_host[host] = entry.timestamp
             if user:
                 result.auth_failure_users_by_host[host].add(user)
 
     # finalize slow queries: sort descending by duration
     result.slow_queries = [sq for _, _, sq in sorted(slow_heap, key=lambda t: t[0], reverse=True)]
 
-    _finalize_findings(result, top_n, brute_force_threshold, brute_force_window_min)
+    _finalize_findings(result, top_n, brute_force_threshold)
     return result
 
 
-def _finalize_findings(result: AnalysisResult, top_n: int, brute_force_threshold: int, brute_force_window_min: int) -> None:
+def _finalize_findings(result: AnalysisResult, top_n: int, brute_force_threshold: int) -> None:
     findings = []
 
-    # Suspicious hosts (possible brute force)
+    # Suspicious hosts (possible brute force) -- simple count threshold.
+    # ponytail: dropped sliding-window tightening; postgres logs usually span
+    # hours, so "N failures from one host" is signal enough. Re-add a window
+    # if sub-second logs produce false positives.
     suspicious = []
-    window = timedelta(minutes=brute_force_window_min)
-    for host, timestamps in result.auth_failures_by_host.items():
-        ts_sorted = sorted(t for t in timestamps if t is not None)
-        count = len(timestamps)
+    for host, count in result.auth_failure_count_by_host.items():
         if count < brute_force_threshold:
             continue
-        flagged = count >= brute_force_threshold
-        if len(ts_sorted) >= 2:
-            # tighten the signal: check if `threshold` failures land within `window`
-            flagged = False
-            for i in range(len(ts_sorted) - brute_force_threshold + 1):
-                if ts_sorted[i + brute_force_threshold - 1] - ts_sorted[i] <= window:
-                    flagged = True
-                    break
-        if flagged:
-            users = result.auth_failure_users_by_host.get(host, set())
-            suspicious.append(SuspiciousHost(
-                host=host,
-                count=count,
-                users=users,
-                first_seen=ts_sorted[0] if ts_sorted else None,
-                last_seen=ts_sorted[-1] if ts_sorted else None,
-            ))
+        users = result.auth_failure_users_by_host.get(host, set())
+        suspicious.append(SuspiciousHost(
+            host=host,
+            count=count,
+            users=users,
+            first_seen=result.auth_failure_first_by_host.get(host),
+            last_seen=result.auth_failure_last_by_host.get(host),
+        ))
     result.suspicious_hosts = sorted(suspicious, key=lambda s: s.count, reverse=True)
 
     for s in result.suspicious_hosts:

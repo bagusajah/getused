@@ -9,7 +9,6 @@ import streamlit as st
 
 from analysis import (
     DEFAULT_BRUTE_FORCE_THRESHOLD,
-    DEFAULT_BRUTE_FORCE_WINDOW_MIN,
     DEFAULT_BUCKET_SECONDS,
     DEFAULT_SLOW_QUERY_LIMIT,
     DEFAULT_SLOW_QUERY_THRESHOLD_MS,
@@ -17,7 +16,6 @@ from analysis import (
     analyze,
 )
 from parser import DEFAULT_LOG_LINE_PREFIX, parse_log_stream
-from report import generate_html_report
 
 st.set_page_config(page_title="PostgreSQL Log Analyzer", layout="wide")
 
@@ -42,15 +40,15 @@ with st.sidebar:
         value=DEFAULT_LOG_LINE_PREFIX,
         help="Must match your postgresql.conf log_line_prefix setting. Ignored for csvlog files.",
     )
-    bucket_choice = st.selectbox("Timeline bucket size", ["1 second", "1 minute", "5 minutes", "1 hour"], index=1)
-    bucket_seconds = {"1 second": 1, "1 minute": 60, "5 minutes": 300, "1 hour": 3600}[bucket_choice]
-    top_n = st.slider("Top N error patterns", 5, 50, DEFAULT_TOP_N)
-    slow_query_limit = st.slider("Max slow queries to keep (top by duration)", 20, 1000, DEFAULT_SLOW_QUERY_LIMIT)
-    slow_query_threshold_ms = st.number_input(
-        "Slow query threshold (ms)", min_value=0.0, value=DEFAULT_SLOW_QUERY_THRESHOLD_MS, step=100.0
-    )
-    brute_force_threshold = st.slider("Brute-force: failed logins to flag", 2, 50, DEFAULT_BRUTE_FORCE_THRESHOLD)
-    brute_force_window_min = st.slider("Brute-force: window (minutes)", 1, 120, DEFAULT_BRUTE_FORCE_WINDOW_MIN)
+    with st.expander("Advanced", expanded=False):
+        bucket_choice = st.selectbox("Timeline bucket size", ["1 second", "1 minute", "5 minutes", "1 hour"], index=1)
+        bucket_seconds = {"1 second": 1, "1 minute": 60, "5 minutes": 300, "1 hour": 3600}[bucket_choice]
+        top_n = st.slider("Top N error patterns", 5, 50, DEFAULT_TOP_N)
+        slow_query_limit = st.slider("Max slow queries to keep (top by duration)", 20, 1000, DEFAULT_SLOW_QUERY_LIMIT)
+        slow_query_threshold_ms = st.number_input(
+            "Slow query threshold (ms)", min_value=0.0, value=DEFAULT_SLOW_QUERY_THRESHOLD_MS, step=100.0
+        )
+        brute_force_threshold = st.slider("Brute-force: failed logins to flag", 2, 50, DEFAULT_BRUTE_FORCE_THRESHOLD)
 
 uploaded_files = st.file_uploader(
     "Upload PostgreSQL log file(s)",
@@ -64,7 +62,7 @@ if not uploaded_files:
 
 
 @st.cache_data(show_spinner="Parsing and analyzing log files…", max_entries=8)
-def _run_analysis(file_bytes_list, filenames, log_line_prefix, bucket_seconds, top_n, slow_query_limit, slow_query_threshold_ms, brute_force_threshold, brute_force_window_min):
+def _run_analysis(file_bytes_list, filenames, log_line_prefix, bucket_seconds, top_n, slow_query_limit, slow_query_threshold_ms, brute_force_threshold):
     import io as _io
 
     def all_entries():
@@ -78,7 +76,6 @@ def _run_analysis(file_bytes_list, filenames, log_line_prefix, bucket_seconds, t
         slow_query_limit=slow_query_limit,
         slow_query_threshold_ms=slow_query_threshold_ms,
         brute_force_threshold=brute_force_threshold,
-        brute_force_window_min=brute_force_window_min,
     )
 
 
@@ -87,7 +84,7 @@ filenames = [f.name for f in uploaded_files]
 
 result = _run_analysis(
     tuple(file_bytes), tuple(filenames), log_line_prefix, bucket_seconds, top_n,
-    slow_query_limit, slow_query_threshold_ms, brute_force_threshold, brute_force_window_min,
+    slow_query_limit, slow_query_threshold_ms, brute_force_threshold,
 )
 
 if result.total_entries == 0:
@@ -232,13 +229,3 @@ if result.findings:
             st.info(text)
 else:
     st.success("No notable issues detected.")
-
-# ---------------------------------------------------------------- Export
-st.header("Export")
-html_report = generate_html_report(result)
-st.download_button(
-    label="📄 Export report as HTML",
-    data=html_report,
-    file_name="pg_log_report.html",
-    mime="text/html",
-)

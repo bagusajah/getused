@@ -192,13 +192,6 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
     active_field: str = "message"
     unparsed_buffer: list[str] = []
 
-    def flush():
-        nonlocal current_fields, message_lines
-        if current_fields is not None:
-            yield _finalize_entry(current_fields, message_lines, source_file)
-        current_fields = None
-        message_lines = []
-
     def append_continuation(text: str) -> None:
         if current_fields is None:
             return
@@ -231,7 +224,8 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
         msg = m.group("message")
 
         if severity in PRIMARY_SEVERITIES:
-            yield from flush()
+            if current_fields is not None:
+                yield _finalize_entry(current_fields, message_lines, source_file)
             current_fields = m.groupdict()
             message_lines = [msg]
             active_field = "message"
@@ -247,7 +241,8 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
         else:  # pragma: no cover - defensive, severity group is a closed set
             append_continuation(line)
 
-    yield from flush()
+    if current_fields is not None:
+        yield _finalize_entry(current_fields, message_lines, source_file)
 
 
 def iter_csvlog_entries(fileobj: Iterable[str], source_file: str = "") -> Iterator[LogEntry]:

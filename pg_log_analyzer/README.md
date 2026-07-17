@@ -19,7 +19,6 @@ patterns.
   5. Deadlocks and lock waits
   6. Connection analysis, including brute-force login detection
   7. Plain-language findings with severity ratings
-- Export the full report as a standalone HTML file
 
 ## Setup
 
@@ -41,8 +40,8 @@ upload your log file(s), and adjust the sidebar settings if needed:
   (default: `%m [%p] %u@%d `). Ignored for csvlog files, since those already
   have structured columns.
 - **Timeline bucket size**, **top error patterns**, **slow query
-  threshold/limit**, and **brute-force detection thresholds** are all
-  tunable in the sidebar.
+  threshold/limit**, and **brute-force detection threshold** are tunable
+  in the sidebar's Advanced section.
 
 ## Tests
 
@@ -58,6 +57,5 @@ pytest tests/
 | `parser.py` | Streaming parser for stderr and csvlog formats |
 | `normalize.py` | Strips literals from messages/queries so duplicates group together |
 | `analysis.py` | Single-pass, memory-bounded aggregation and issue detection |
-| `report.py` | Standalone HTML report renderer |
 | `app.py` | Streamlit UI |
 | `tests/` | Unit tests for the parser and analysis engine |

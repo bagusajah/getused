@@ -17,7 +17,7 @@ LINES = """\
 
 def test_analyze_counts_and_findings():
     entries = list(iter_stderr_entries(LINES.splitlines(keepends=True)))
-    result = analyze(entries, brute_force_threshold=5, brute_force_window_min=10)
+    result = analyze(entries, brute_force_threshold=5)
 
     assert result.total_entries == 9
     assert result.deadlock_count == 2
