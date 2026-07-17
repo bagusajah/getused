@@ -29,51 +29,104 @@ PRIMARY_SEVERITIES = {
 SECONDARY_SEVERITIES = {"DETAIL", "HINT", "STATEMENT", "CONTEXT", "QUERY"}
 ALL_SEVERITIES = PRIMARY_SEVERITIES | SECONDARY_SEVERITIES
 
-# Maps a printf-style log_line_prefix escape to a named regex group.
-# Unknown escapes fall back to a permissive non-greedy token.
-_CODE_PATTERNS = {
-    "%m": r"(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? ?\S*)",
-    "%t": r"(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ?\S*)",
-    "%n": r"(?P<timestamp>\d+\.\d+)",
-    "%p": r"(?P<pid>\d+)",
-    "%P": r"(?P<pid>\d+)",
-    "%l": r"(?P<line_num>\d+)",
-    "%u": r"(?P<user>[^@\[\]\s]*)",
-    "%d": r"(?P<database>[^\s\[\]]*)",
-    "%r": r"(?P<remote>[^\s\[\]]*)",
-    "%h": r"(?P<remote_host>[^\s\[\]]*)",
+# Maps a printf-style log_line_prefix escape to (named_group, inner_pattern).
+# build_prefix_regex wraps the inner pattern in a named group, renaming on
+# collision (e.g. "remote_host_2") so a prefix with repeated fields -- common
+# with custom prefixes -- compiles instead of raising "redefinition of group".
+# The first occurrence always keeps the base name, so the parser's lookups by
+# "user"/"pid"/etc. still resolve to the first (primary) field of that kind.
+_CODE_FIELDS = {
+    "%m": ("timestamp", r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? ?\S*"),
+    "%t": ("timestamp", r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ?\S*"),
+    "%n": ("timestamp", r"\d+\.\d+"),
+    "%p": ("pid", r"\d+"),
+    "%P": ("pid", r"\d+"),
+    "%l": ("line_num", r"\d+"),
+    "%u": ("user", r"[^@\[\]\s]*"),
+    "%d": ("database", r"[^\s\[\]]*"),
+    "%r": ("remote", r"[^\s\[\]]*"),
+    "%h": ("remote_host", r"[^\s\[\]]*"),
     # %a (application_name) defaults to the literal string "[unknown]" when
     # a client hasn't set one, so its value can itself contain brackets --
     # unlike the other fields it can't be bounded by excluding "[]". Match
     # lazily instead and rely on the next literal/field in the prefix to
     # anchor where it ends.
-    "%a": r"(?P<application>.*?)",
-    "%c": r"(?P<session_id>[0-9a-fA-F.]*)",
-    "%v": r"(?P<vxid>\S*)",
-    "%x": r"(?P<txid>\S*)",
-    "%e": r"(?P<sqlstate>\w*)",
-    "%i": r"(?P<command_tag>[^\s\[\]]*)",
-    "%q": "",
-    "%%": "%",
+    "%a": ("application", r".*?"),
+    "%c": ("session_id", r"[0-9a-fA-F.]*"),
+    "%v": ("vxid", r"\S*"),
+    "%x": ("txid", r"\S*"),
+    "%e": ("sqlstate", r"\w*"),
+    "%i": ("command_tag", r"[^\s\[\]]*"),
 }
+# Non-capturing escapes.
+_CODE_LITERALS = {"%q": "", "%%": "%"}
 
 _SEVERITY_GROUP = r"(?P<severity>%s):\s*" % "|".join(sorted(ALL_SEVERITIES, key=len, reverse=True))
+
+# Locates the leading severity keyword in a stderr line (e.g. "... user@db LOG:").
+# The prefix body is whatever appears before this match. The lookbehind stops the
+# keywords from matching as a substring of a longer uppercase word.
+_SEVERITY_SPLIT_RE = re.compile(
+    r"(?<![A-Z])(" + "|".join(sorted(ALL_SEVERITIES, key=len, reverse=True)) + r"):\s"
+)
+
+# Field recognizers used when inferring a log_line_prefix from sample lines.
+# Tried in priority order at each scan position: most specific first so that,
+# e.g., a "host:port" is recognised as %r before %h can grab the host half.
+# The timestamp patterns deliberately exclude brackets from the optional
+# trailing timezone token, so a following "[pid]" isn't swallowed into the
+# timestamp span. %n/%p use a negative lookahead so the leading digits of a
+# dotted IP (10.0.0.9) aren't mis-read as an epoch or pid; such tokens fall
+# through to %h (or %r when a port is present).
+_DETECT_FIELD_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    # %a (application_name): a bracketed token that isn't pure digits. Postgres
+    # renders an unset application_name as "[unknown]", so the value can contain
+    # brackets while a real name like "pg_dump" cannot -- emitting %a (lazy ".*?")
+    # for this slot lets one template match both "[[unknown]-postgres]" and
+    # "[pg_dump-postgres]" forms. Pure-digit brackets ("[12345]") stay a pid.
+    ("%a", re.compile(r"\[(?![\d]+\])[^\[\]]+\]")),
+    ("%m", re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+(?: [^\s\[\]]+)?")),
+    ("%t", re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: [^\s\[\]]+)?")),
+    ("%n", re.compile(r"\d+\.\d+(?![.\d])")),
+    ("%c", re.compile(r"[0-9a-fA-F]{8}\.[0-9a-fA-F]+")),
+    ("%r", re.compile(r"[^\s\[\]():@]+[:(]\d+\)?")),
+    ("%u@%d", re.compile(r"[^\s@\[\]()]+@[^\s@\[\]()]+")),
+    ("%p", re.compile(r"\d+(?![.\d])")),
+    ("%h", re.compile(r"[^\s@\[\]()]+")),
+]
 
 
 def build_prefix_regex(log_line_prefix: str) -> re.Pattern:
     """Turn a postgresql.conf log_line_prefix template into a compiled regex.
 
     The resulting regex has named groups for every recognised escape plus
-    trailing ``severity`` and ``message`` groups.
+    trailing ``severity`` and ``message`` groups. If the same escape appears
+    more than once (e.g. several ``%h`` fields in a custom prefix), later
+    occurrences get suffixed group names (``remote_host_2`` ...) so the regex
+    still compiles; the first occurrence always keeps the base name.
     """
     pattern_parts = ["^"]
+    used_names: set[str] = set()
     i = 0
     n = len(log_line_prefix)
     while i < n:
         ch = log_line_prefix[i]
         if ch == "%" and i + 1 < n:
             code = log_line_prefix[i : i + 2]
-            pattern_parts.append(_CODE_PATTERNS.get(code, r"\S*"))
+            if code in _CODE_FIELDS:
+                name, inner = _CODE_FIELDS[code]
+                unique = name
+                suffix = 2
+                while unique in used_names:
+                    unique = f"{name}_{suffix}"
+                    suffix += 1
+                used_names.add(unique)
+                pattern_parts.append(f"(?P<{unique}>{inner})")
+            elif code in _CODE_LITERALS:
+                pattern_parts.append(_CODE_LITERALS[code])
+            else:
+                # Unknown escape -- permissive non-greedy token.
+                pattern_parts.append(r"\S*")
             i += 2
         else:
             pattern_parts.append(re.escape(ch))
@@ -81,6 +134,154 @@ def build_prefix_regex(log_line_prefix: str) -> re.Pattern:
     pattern_parts.append(_SEVERITY_GROUP)
     pattern_parts.append(r"(?P<message>.*)$")
     return re.compile("".join(pattern_parts), re.DOTALL)
+
+
+def _tokenize_prefix_body(body: str) -> list[tuple[str, str]]:
+    """Split the text preceding a severity keyword into (kind, text) tokens.
+
+    ``kind`` is ``"L"`` for a literal run, or the escape code (``"%m"``,
+    ``"%p"``, ``"%u@%d"``, ...) for a recognised field. Scanning is greedy and
+    priority-ordered via ``_DETECT_FIELD_PATTERNS``; anything that no field
+    matches is accumulated as a literal character.
+    """
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(body)
+    lit: list[str] = []
+    while i < n:
+        for code, pat in _DETECT_FIELD_PATTERNS:
+            m = pat.match(body, i)
+            if m and m.end() > i:
+                if lit:
+                    tokens.append(("L", "".join(lit)))
+                    lit = []
+                tokens.append((code, m.group(0)))
+                i = m.end()
+                break
+        else:
+            lit.append(body[i])
+            i += 1
+    if lit:
+        tokens.append(("L", "".join(lit)))
+    return tokens
+
+
+@dataclass
+class PrefixDetection:
+    """Result of inferring a log_line_prefix from sample lines.
+
+    ``prefix`` is the chosen template (or ``None`` if none was confident
+    enough). ``candidates`` lists every template that was tried, ranked by the
+    fraction of sample lines its regex matched, so a caller can show *why* a
+    detection failed. Each entry is ``(template, match_fraction, votes)`` where
+    ``votes`` is how many sample lines produced that skeleton.
+    """
+    prefix: Optional[str] = None
+    candidates: list[tuple[str, float, int]] = field(default_factory=list)
+    sample_count: int = 0
+
+
+def _template_from_tokens(toks: list[tuple[str, str]]) -> str:
+    """Render a tokenized prefix body as a log_line_prefix template string.
+
+    A bare digit run is ambiguous between %p (pid) and %l (session line
+    number); build_prefix_regex maps both to ``\\d+`` but under different group
+    names, so the second+ occurrence is relabelled %l to avoid a duplicate
+    "pid" group for prefixes like "%m [%p] %l ...".
+    """
+    parts: list[str] = []
+    pid_seen = 0
+    for k, v in toks:
+        if k == "L":
+            parts.append(v)
+            continue
+        if k == "%p":
+            pid_seen += 1
+            parts.append("%l" if pid_seen > 1 else "%p")
+        else:
+            parts.append(k)
+    return "".join(parts)
+
+
+# Accept a detected prefix only if its regex matches at least this fraction of
+# the severity-bearing sample lines, and consider at most this many distinct
+# skeletons (by frequency) as candidates.
+_DETECT_ACCEPT_THRESHOLD = 0.5
+_DETECT_MAX_CANDIDATES = 5
+
+
+def detect_log_line_prefix_detailed(sample_lines: list[str]) -> PrefixDetection:
+    """Infer a log_line_prefix and return a :class:`PrefixDetection`.
+
+    Each severity-bearing sample line is tokenised into a "skeleton" (the
+    sequence of field codes plus the fixed literal text). The most frequent
+    skeletons become candidate templates; each candidate is scored by how many
+    of *all* sample lines its compiled regex matches. Because
+    :func:`build_prefix_regex` uses permissive (zero-or-more) field patterns,
+    the true full prefix matches both authenticated and pre-authentication
+    lines, so it wins on score even when the file head is noisy.
+    """
+    from collections import Counter
+
+    bodies: list[str] = []
+    full_lines: list[str] = []
+    for raw in sample_lines:
+        line = raw.rstrip("\r\n")
+        if not line or line.startswith("\t"):
+            continue
+        m = _SEVERITY_SPLIT_RE.search(line)
+        if not m:
+            continue
+        body = line[: m.start()]
+        if not body.strip():
+            continue
+        bodies.append(body)
+        full_lines.append(line)
+
+    if not bodies:
+        return PrefixDetection()
+
+    tokenized = [_tokenize_prefix_body(b) for b in bodies]
+
+    def skeleton(toks: list[tuple[str, str]]) -> tuple:
+        # Fields collapse to just their code; literals keep their text, so two
+        # lines share a skeleton iff they have identical structure AND fixed text.
+        return tuple((k, v) if k == "L" else (k, "") for k, v in toks)
+
+    skel_to_tokens: dict[tuple, list[tuple[str, str]]] = {}
+    skel_counts: Counter = Counter()
+    for toks in tokenized:
+        skel = skeleton(toks)
+        skel_to_tokens.setdefault(skel, toks)
+        skel_counts[skel] += 1
+
+    candidates: list[tuple[str, float, int]] = []
+    seen_templates: set[str] = set()
+    for skel, votes in skel_counts.most_common(_DETECT_MAX_CANDIDATES):
+        template = _template_from_tokens(skel_to_tokens[skel])
+        if template in seen_templates:
+            continue
+        seen_templates.add(template)
+        try:
+            validate_re = build_prefix_regex(template)
+        except re.error:
+            # Duplicate named group / otherwise invalid -- skip this candidate.
+            continue
+        matched = sum(1 for fl in full_lines if validate_re.match(fl))
+        candidates.append((template, matched / len(full_lines), votes))
+
+    candidates.sort(key=lambda c: c[1], reverse=True)
+    prefix = candidates[0][0] if candidates and candidates[0][1] >= _DETECT_ACCEPT_THRESHOLD else None
+    return PrefixDetection(prefix=prefix, candidates=candidates, sample_count=len(full_lines))
+
+
+def detect_log_line_prefix(sample_lines: list[str], default: Optional[str] = None) -> Optional[str]:
+    """Infer a log_line_prefix from stderr log lines; return the template or ``default``.
+
+    Thin convenience wrapper around :func:`detect_log_line_prefix_detailed` for
+    callers that only need the chosen prefix.
+    """
+    return detect_log_line_prefix_detailed(sample_lines).prefix or default
 
 
 _DURATION_RE = re.compile(
@@ -170,7 +371,11 @@ def _finalize_entry(fields: dict, message_lines: list[str], source_file: str) ->
         statement=fields.get("statement", "") or "",
         context=fields.get("context", "") or "",
         application=fields.get("application", "") or "",
-        remote_host=_extract_host(fields.get("remote_host", "") or fields.get("remote", "") or ""),
+        # Prefer %r (host:port) when present -- it is the reliable host source
+        # and the only one for prefixes like "%m [%p] %r ". Fall back to %h.
+        # When a custom prefix repeats %h, the first occurrence is "remote_host"
+        # and may be a spurious literal-like value, so %r wins whenever set.
+        remote_host=_extract_host(fields.get("remote", "") or fields.get("remote_host", "") or ""),
         source_file=source_file,
     )
     duration, inline_statement = _apply_duration(entry.message)

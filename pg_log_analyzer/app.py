@@ -1,6 +1,7 @@
 """Streamlit web app: upload PostgreSQL log files, get an issue-detection dashboard."""
 from __future__ import annotations
 
+import io
 import itertools
 
 import altair as alt
@@ -15,7 +16,14 @@ from analysis import (
     DEFAULT_TOP_N,
     analyze,
 )
-from parser import DEFAULT_LOG_LINE_PREFIX, parse_log_stream
+from parser import (
+    DEFAULT_LOG_LINE_PREFIX,
+    PrefixDetection,
+    detect_format,
+    detect_log_line_prefix_detailed,
+    open_text_stream,
+    parse_log_stream,
+)
 
 st.set_page_config(page_title="PostgreSQL Log Analyzer", layout="wide")
 
@@ -33,13 +41,97 @@ def _severity_badge(severity: str) -> str:
 st.title("🐘 PostgreSQL Log Analyzer")
 st.caption("Upload stderr or csvlog PostgreSQL log files (.log, .csv, .gz) to get a searchable issue-detection dashboard.")
 
+uploaded_files = st.file_uploader(
+    "Upload PostgreSQL log file(s)",
+    type=["log", "csv", "gz", "txt"],
+    accept_multiple_files=True,
+)
+
+file_bytes = [f.getvalue() for f in uploaded_files] if uploaded_files else []
+filenames = [f.name for f in uploaded_files] if uploaded_files else []
+
+
+_PREFIX_SAMPLE_LINES = 200
+
+
+def _peek_sample(data: bytes, name: str, n: int = _PREFIX_SAMPLE_LINES) -> list[str]:
+    """Read up to ``n`` lines from the head of an in-memory log blob.
+
+    Uses readline so the full file is never scanned -- cost scales with ``n``,
+    not with file size. Reuses the already-loaded ``file_bytes`` so nothing is
+    read from disk a second time.
+    """
+    try:
+        stream = open_text_stream(io.BytesIO(data), name)
+    except OSError:
+        return []
+    sample = []
+    for _ in range(n):
+        line = stream.readline()
+        if not line:
+            break
+        sample.append(line)
+    return sample
+
+
+@st.cache_data(show_spinner="Detecting log_line_prefix…", max_entries=8)
+def _detect_prefix_cached(sample_tuple, filename) -> PrefixDetection:
+    # Cached on the small sample (a few KB), NOT on the full file bytes, so a
+    # 20 MB upload doesn't get hashed on every rerun.
+    sample = list(sample_tuple)
+    if not sample or detect_format(filename, sample) != "stderr":
+        return PrefixDetection()
+    return detect_log_line_prefix_detailed(sample)
+
+
 with st.sidebar:
     st.header("Settings")
-    log_line_prefix = st.text_input(
-        "log_line_prefix (stderr format only)",
-        value=DEFAULT_LOG_LINE_PREFIX,
-        help="Must match your postgresql.conf log_line_prefix setting. Ignored for csvlog files.",
+    auto_detect = st.checkbox(
+        "Auto-detect log_line_prefix",
+        value=True,
+        help="Infer the prefix from the uploaded stderr log file(s). Ignored for csvlog files.",
     )
+    if auto_detect:
+        detection = PrefixDetection()
+        sample_for_diag: list[str] = []
+        if file_bytes:
+            for data, name in zip(file_bytes, filenames):
+                sample_for_diag = _peek_sample(data, name)
+                if sample_for_diag and detect_format(name, sample_for_diag) == "stderr":
+                    detection = _detect_prefix_cached(tuple(sample_for_diag), name)
+                    break
+        log_line_prefix = detection.prefix or DEFAULT_LOG_LINE_PREFIX
+        if file_bytes:
+            if detection.prefix:
+                st.text_input(
+                    "Detected log_line_prefix (read-only)",
+                    value=detection.prefix,
+                    disabled=True,
+                    help="Auto-detected from the uploaded file(s). Uncheck auto-detect to override.",
+                )
+            else:
+                st.warning("Could not confidently detect the prefix; using the default. Uncheck to enter it manually.")
+                with st.expander("Why? Detection details", expanded=False):
+                    st.caption(f"Examined {detection.sample_count} severity-bearing lines from the file head.")
+                    if detection.candidates:
+                        cdf = pd.DataFrame(
+                            [
+                                {"template": t, "match %": round(p * 100), "votes": v}
+                                for t, p, v in detection.candidates
+                            ]
+                        )
+                        st.dataframe(cdf, use_container_width=True, hide_index=True)
+                    else:
+                        st.write("No candidate prefixes could be derived (file may be csvlog or non-PostgreSQL).")
+                    if sample_for_diag:
+                        st.caption("First sample lines:")
+                        st.code("".join(sample_for_diag[:8]), language="text")
+    else:
+        log_line_prefix = st.text_input(
+            "log_line_prefix (stderr format only)",
+            value=DEFAULT_LOG_LINE_PREFIX,
+            help="Must match your postgresql.conf log_line_prefix setting. Ignored for csvlog files.",
+        )
     with st.expander("Advanced", expanded=False):
         bucket_choice = st.selectbox("Timeline bucket size", ["1 second", "1 minute", "5 minutes", "1 hour"], index=1)
         bucket_seconds = {"1 second": 1, "1 minute": 60, "5 minutes": 300, "1 hour": 3600}[bucket_choice]
@@ -49,12 +141,6 @@ with st.sidebar:
             "Slow query threshold (ms)", min_value=0.0, value=DEFAULT_SLOW_QUERY_THRESHOLD_MS, step=100.0
         )
         brute_force_threshold = st.slider("Brute-force: failed logins to flag", 2, 50, DEFAULT_BRUTE_FORCE_THRESHOLD)
-
-uploaded_files = st.file_uploader(
-    "Upload PostgreSQL log file(s)",
-    type=["log", "csv", "gz", "txt"],
-    accept_multiple_files=True,
-)
 
 if not uploaded_files:
     st.info("Upload one or more log files to begin.")
@@ -78,9 +164,6 @@ def _run_analysis(file_bytes_list, filenames, log_line_prefix, bucket_seconds, t
         brute_force_threshold=brute_force_threshold,
     )
 
-
-file_bytes = [f.getvalue() for f in uploaded_files]
-filenames = [f.name for f in uploaded_files]
 
 result = _run_analysis(
     tuple(file_bytes), tuple(filenames), log_line_prefix, bucket_seconds, top_n,
