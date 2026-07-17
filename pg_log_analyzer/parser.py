@@ -42,7 +42,12 @@ _CODE_PATTERNS = {
     "%d": r"(?P<database>[^\s\[\]]*)",
     "%r": r"(?P<remote>[^\s\[\]]*)",
     "%h": r"(?P<remote_host>[^\s\[\]]*)",
-    "%a": r"(?P<application>[^\s\[\]]*)",
+    # %a (application_name) defaults to the literal string "[unknown]" when
+    # a client hasn't set one, so its value can itself contain brackets --
+    # unlike the other fields it can't be bounded by excluding "[]". Match
+    # lazily instead and rely on the next literal/field in the prefix to
+    # anchor where it ends.
+    "%a": r"(?P<application>.*?)",
     "%c": r"(?P<session_id>[0-9a-fA-F.]*)",
     "%v": r"(?P<vxid>\S*)",
     "%x": r"(?P<txid>\S*)",
@@ -52,7 +57,7 @@ _CODE_PATTERNS = {
     "%%": "%",
 }
 
-_SEVERITY_GROUP = r"(?P<severity>%s):\s?" % "|".join(sorted(ALL_SEVERITIES, key=len, reverse=True))
+_SEVERITY_GROUP = r"(?P<severity>%s):\s*" % "|".join(sorted(ALL_SEVERITIES, key=len, reverse=True))
 
 
 def build_prefix_regex(log_line_prefix: str) -> re.Pattern:
@@ -130,6 +135,17 @@ def _parse_timestamp(text: str) -> Optional[datetime]:
     return None
 
 
+_HOST_PORT_RE = re.compile(r"^([^\s(:]+)(?:[:(]\d+\)?)?$")
+
+
+def _extract_host(value: str) -> str:
+    """Strip a trailing port from a %r-style 'host(port)' or 'host:port' value."""
+    if not value:
+        return ""
+    m = _HOST_PORT_RE.match(value)
+    return m.group(1) if m else value
+
+
 def _apply_duration(message: str) -> tuple[Optional[float], Optional[str]]:
     m = _DURATION_RE.search(message or "")
     if not m:
@@ -154,7 +170,7 @@ def _finalize_entry(fields: dict, message_lines: list[str], source_file: str) ->
         statement=fields.get("statement", "") or "",
         context=fields.get("context", "") or "",
         application=fields.get("application", "") or "",
-        remote_host=fields.get("remote_host", "") or fields.get("remote", "") or "",
+        remote_host=_extract_host(fields.get("remote_host", "") or fields.get("remote", "") or ""),
         source_file=source_file,
     )
     duration, inline_statement = _apply_duration(entry.message)
@@ -170,6 +186,10 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
 
     current_fields: Optional[dict] = None
     message_lines: list[str] = []
+    # Points at whichever field continuation (tab-indented) lines should be
+    # appended to: "message" for the primary line, or a key into
+    # current_fields for a secondary line (DETAIL/HINT/STATEMENT/CONTEXT).
+    active_field: str = "message"
     unparsed_buffer: list[str] = []
 
     def flush():
@@ -179,14 +199,22 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
         current_fields = None
         message_lines = []
 
+    def append_continuation(text: str) -> None:
+        if current_fields is None:
+            return
+        if active_field == "message":
+            message_lines.append(text)
+        else:
+            existing = current_fields.get(active_field, "")
+            current_fields[active_field] = (existing + "\n" + text) if existing else text
+
     for raw_line in lines:
         line = raw_line.rstrip("\n").rstrip("\r")
         if not line:
             continue
         if line.startswith("\t"):
-            # Continuation of the previous message (embedded newline).
-            if current_fields is not None:
-                message_lines.append(line[1:])
+            # Continuation of whichever field was most recently opened.
+            append_continuation(line[1:])
             continue
 
         m = prefix_re.match(line)
@@ -194,7 +222,7 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
             # Doesn't match our prefix at all -- either garbage, or a
             # continuation line that (unusually) wasn't tab-prefixed.
             if current_fields is not None:
-                message_lines.append(line)
+                append_continuation(line)
             else:
                 unparsed_buffer.append(line)
             continue
@@ -206,6 +234,7 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
             yield from flush()
             current_fields = m.groupdict()
             message_lines = [msg]
+            active_field = "message"
         elif severity in SECONDARY_SEVERITIES:
             if current_fields is None:
                 continue
@@ -214,9 +243,9 @@ def iter_stderr_entries(lines: Iterable[str], log_line_prefix: str = DEFAULT_LOG
                 key = "statement"
             existing = current_fields.get(key, "")
             current_fields[key] = (existing + "\n" + msg) if existing else msg
+            active_field = key
         else:  # pragma: no cover - defensive, severity group is a closed set
-            if current_fields is not None:
-                message_lines.append(line)
+            append_continuation(line)
 
     yield from flush()
 
@@ -246,7 +275,7 @@ def iter_csvlog_entries(fileobj: Iterable[str], source_file: str = "") -> Iterat
             statement=values.get("statement", "") or "",
             context=values.get("context", "") or "",
             application=values.get("application", "") or "",
-            remote_host=(values.get("remote", "") or "").split(":")[0],
+            remote_host=_extract_host(values.get("remote", "") or ""),
             source_file=source_file,
         )
         duration, inline_statement = _apply_duration(entry.message)

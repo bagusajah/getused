@@ -168,3 +168,40 @@ def test_parse_log_stream_custom_prefix_with_remote_host():
     entries = list(iter_stderr_entries([line], log_line_prefix=prefix))
     assert len(entries) == 1
     assert entries[0].remote_host == "10.0.0.9"
+
+
+def test_prefix_with_bracketed_application_and_r_host_port():
+    # Real-world prefix seen in production: "[Site] %m %d [%a-%u] [%p] %r ~~"
+    # %a defaults to the literal "[unknown]" (brackets and all) when a
+    # client hasn't set application_name, and %r bundles host+port together.
+    prefix = "[Site] %m %d [%a-%u] [%p] %r ~~"
+    line = (
+        "[Site] 2026-04-09 00:00:30 WIB mydb [[unknown]-postgres] [1814997] "
+        '192.168.5.10(59666) ~~ERROR:  invalid input syntax for type smallint: "" at character 1247\n'
+    )
+    entries = list(iter_stderr_entries([line], log_line_prefix=prefix))
+    assert len(entries) == 1
+    e = entries[0]
+    assert e.application == "[unknown]"
+    assert e.user == "postgres"
+    assert e.database == "mydb"
+    assert e.remote_host == "192.168.5.10"
+
+
+def test_multiline_statement_continuation_does_not_leak_into_message():
+    # Regression test: continuation (tab-indented) lines after a STATEMENT
+    # must attach to the statement field, not bleed into the ERROR message
+    # of the primary entry that preceded it.
+    lines = [
+        '2024-01-15 02:00:00.000 UTC [1] a@d ERROR:  syntax error at or near "AND" at character 42\n',
+        "2024-01-15 02:00:00.000 UTC [1] a@d STATEMENT:  SELECT * FROM foo\n",
+        "\tinner join bar on bar.id = foo.id\n",
+        "\tWHERE 1=1 AND\n",
+    ]
+    entries = list(iter_stderr_entries(lines))
+    assert len(entries) == 1
+    e = entries[0]
+    assert e.message == 'syntax error at or near "AND" at character 42'
+    assert "inner join bar" in e.statement
+    assert "WHERE 1=1 AND" in e.statement
+    assert "inner join" not in e.message
