@@ -1,0 +1,37 @@
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Local dumps / exported reports -- often contain real schema+data and
+# should never be committed
+*.sql
+*.sql.gz
+*.dump
+*.backup
+pg_schema_report_*.json
+pg_schema_report_*.html
+pg_schema_findings_*.csv

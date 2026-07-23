@@ -1,0 +1,45 @@
+# Version control / CI
+.git/
+.github/
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Docs (not needed at runtime; keeps image build context small)
+README.md
+
+# Secrets / local config -- never send these to the build context
+.env
+.env.*
+*.pem
+*.key
+.streamlit/secrets.toml
+
+# Local data / dumps that might get dropped in the repo dir for testing --
+# these can be large and/or contain sensitive schema+data, never bake into
+# an image
+*.sql
+*.sql.gz
+*.dump
+*.backup
+
+# Docker files themselves don't need to be in the build context
+Dockerfile
+.dockerignore
+docker-compose*.yml
